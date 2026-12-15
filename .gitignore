@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+清理日志.txt
+删除计划.json
