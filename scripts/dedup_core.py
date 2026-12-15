@@ -7,7 +7,8 @@
   python dedup_core.py execute "<删除计划.json>"
   python dedup_core.py verify  "<删除计划.json>"
 
-安全：删除一律通过 send2trash 送入回收站，可还原；绝不永久删除。
+安全：删除一律通过 Windows 系统回收站接口送入回收站，可还原；绝不永久删除。
+零依赖：只用 Python 标准库 + Windows 系统 API，无需 pip install 任何东西。
 """
 
 import sys
@@ -17,14 +18,51 @@ import hashlib
 import collections
 import re
 import argparse
+import ctypes
+from ctypes import wintypes
 
 MB = 1048576
 COPY_RE = re.compile(r'\(\d+\)')
 
-try:
-    from send2trash import send2trash
-except ImportError:
-    send2trash = None
+
+# ---- Windows 系统回收站接口（零依赖） ----
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [
+        ('hwnd', wintypes.HWND),
+        ('wFunc', wintypes.UINT),
+        ('pFrom', wintypes.LPCWSTR),
+        ('pTo', wintypes.LPCWSTR),
+        ('fFlags', ctypes.c_uint16),
+        ('fAnyOperationsAborted', wintypes.BOOL),
+        ('hNameMappings', ctypes.c_void_p),
+        ('lpszProgressTitle', wintypes.LPCWSTR),
+    ]
+
+
+FO_DELETE = 0x0003
+FOF_ALLOWUNDO = 0x0040      # 送入回收站（可还原）
+FOF_NOCONFIRMATION = 0x0010
+FOF_NOERRORUI = 0x0400
+FOF_SILENT = 0x0004
+RECYCLE_FLAGS = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+
+
+def send_to_recycle(path):
+    """用 Windows 系统 API 把文件送入回收站，返回 (是否成功, 错误码)。"""
+    op = SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = FO_DELETE
+    op.pFrom = os.path.abspath(path) + '\0'   # SHFileOperation 要求双 NUL 结尾
+    op.pTo = None
+    op.fFlags = RECYCLE_FLAGS
+    op.fAnyOperationsAborted = False
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+    try:
+        res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    except Exception as e:
+        return False, str(e)
+    return (res == 0 and not op.fAnyOperationsAborted), res
 
 
 def long_path(p):
@@ -115,8 +153,8 @@ def cmd_scan(args):
 
 
 def cmd_execute(args):
-    if send2trash is None:
-        print(json.dumps({'error': '缺少 send2trash，请先 pip install send2trash'}, ensure_ascii=False))
+    if sys.platform != 'win32':
+        print(json.dumps({'error': '本工具仅支持 Windows 系统'}, ensure_ascii=False))
         return 1
     if not os.path.exists(args.plan):
         print(json.dumps({'error': '删除计划不存在: %s' % args.plan}, ensure_ascii=False))
@@ -135,12 +173,12 @@ def cmd_execute(args):
         if not os.path.exists(t['path']):
             skip += 1
             continue
-        try:
-            send2trash(t['path'])
+        success, code = send_to_recycle(t['path'])
+        if success and not os.path.exists(t['path']):
             ok += 1
-        except Exception as e:
+        else:
             fail += 1
-            errors.append({'file': t['rel'], 'error': str(e)})
+            errors.append({'file': t['rel'], 'error': '系统回收站接口返回: %s' % code})
 
     result = {'deleted': ok, 'failed': fail, 'skipped': skip, 'errors': errors[:50]}
     log_path = os.path.join(os.path.dirname(os.path.abspath(args.plan)), '清理日志.txt')
